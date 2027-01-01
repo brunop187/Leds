@@ -74,20 +74,31 @@ async function send(key,bytes){
 
 $('connect').onclick=async()=>{
   if(!navigator.bluetooth){say('Dieser Browser kann kein Bluetooth. Am iPhone bitte in Bluefy öffnen.');return}
+  let step='Gerät auswählen';
   try{
     say('Suche…');
-    const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[0xffe0]});
+    const ids=[0xffe0,0xfff0,0xffd0,0xffd5,0xffb0,0xff00,0xae00,'6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
+    const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:ids});
     dev.addEventListener('gattserverdisconnected',()=>{ch=null;say('Verbindung getrennt')});
+    step='Verbinden'; say(step+'…');
     const server=await dev.gatt.connect();
-    const service=await server.getPrimaryService(0xffe0);
-    ch=await service.getCharacteristic(0xffe1);
+    step='Dienste lesen'; say(step+'…');
+    let found=[], service=null, target=null;
+    for(const s of await server.getPrimaryServices()){
+      const list=await s.getCharacteristics();
+      found.push(s.uuid.slice(0,8)+': '+list.map(c=>c.uuid.slice(0,8)).join(', '));
+      const c=list.find(c=>c.uuid.startsWith('0000ffe1'));
+      if(c){service=s;target=c}
+    }
+    if(!target){say('Anderer Controller. Bitte Screenshot schicken: '+(found.join(' | ')||'keine Dienste'));return}
+    ch=target;
     if($('type').value==='sp110e'){
       // Anmeldung, die manche SP110E verlangen
       try{const n=await service.getCharacteristic(0xffe2);await n.writeValue(new Uint8Array([1,0]))}catch(e){}
       await send('hello',[0x01,0xB7,0xE3,0xD5]);
     }
     say('Verbunden mit '+(dev.name||'Controller'));
-  }catch(e){say('Keine Verbindung: '+e.message)}
+  }catch(e){say('Fehler bei „'+step+'“: '+((e&&e.message)||String(e)))}
 };
 
 const setColor=c=>{color=c;send('color',cmd.color(c,+$('bright').value))};
