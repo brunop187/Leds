@@ -64,7 +64,7 @@ async function send(key,bytes){
     let k;
     while((k=Object.keys(pending)[0])){
       const data=new Uint8Array(pending[k]); delete pending[k];
-      if(ch.properties.writeWithoutResponse&&ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(data);
+      if(ch.properties&&ch.properties.writeWithoutResponse&&ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(data);
       else await ch.writeValue(data);
       await new Promise(r=>setTimeout(r,60));
     }
@@ -87,7 +87,7 @@ $('connect').onclick=async()=>{
     for(const s of await server.getPrimaryServices()){
       const list=await s.getCharacteristics();
       found.push(s.uuid.slice(0,8)+': '+list.map(c=>c.uuid.slice(0,8)).join(', '));
-      const c=list.find(c=>c.uuid.startsWith('0000ffe1'));
+      const c=list.find(c=>/^(0000)?ffe1/i.test(c.uuid));
       if(c){service=s;target=c}
     }
     if(!target){say('Anderer Controller. Bitte Screenshot schicken: '+(found.join(' | ')||'keine Dienste'));return}
