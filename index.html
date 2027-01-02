@@ -70,7 +70,7 @@ const devices=[['bled','B.led'],['rahmen','Rahmen']].map(([key,name])=>({
   ...{type:oldType,bright:150,saved:load('ledColors',[]),id:null},
   ...load('led_'+key,{})
 }));
-const store=d=>keep('led_'+d.key,{type:d.type,bright:d.bright,saved:d.saved,id:d.id,color:d.color});
+const store=d=>keep('led_'+d.key,{on:d.on,type:d.type,bright:d.bright,saved:d.saved,id:d.id,color:d.color});
 let current=null, deleting=false;
 
 // Befehle je nach Controller
@@ -116,7 +116,29 @@ async function open_(d,dev){
     try{const n=await service.getCharacteristic(uuid('ffe2'));await n.writeValue(new Uint8Array([1,0]))}catch(e){}
     await send(d,'hello',[0x01,0xB7,0xE3,0xD5]);
   }
+  await readState(d);
   say(d,'Verbunden');
+}
+
+// Fragt beim Controller nach, ob er an ist und wie hell (nur SP110E)
+async function readState(d){
+  const ch=d.ch;
+  if(d.type!=='sp110e'||!ch.startNotifications)return;
+  try{
+    let done; const answered=new Promise(r=>done=r);
+    ch.ledDone=done;
+    if(!ch.ledListening){
+      ch.ledListening=true;
+      ch.addEventListener('characteristicvaluechanged',e=>{
+        const v=e.target.value;
+        if(v.byteLength!==12||v.getUint8(0)>1)return;
+        d.on=v.getUint8(0)===1; d.bright=Math.max(5,v.getUint8(3)); store(d); render(); ch.ledDone();
+      });
+    }
+    await ch.startNotifications();
+    await send(d,'info',[0,0,0,0x10]);
+    await Promise.race([answered,new Promise(r=>setTimeout(r,1000))]);
+  }catch(e){}
 }
 
 // Reißt die Verbindung ab, wird ohne Antippen neu verbunden
@@ -151,10 +173,12 @@ function connect(d){
 // Ist noch nicht verbunden, wird zuerst verbunden und dann gesendet
 async function setColor(d,c){
   d.color=[...c]; store(d);
-  if(await connect(d)){d.on=true;send(d,'color',cmd.color(d,d.color));send(d,'bright',cmd.bright(d));render()}
+  if(await connect(d)){if(!d.on){d.on=true;send(d,'power',cmd.power(d,true))}store(d);send(d,'color',cmd.color(d,d.color));send(d,'bright',cmd.bright(d));render()}
 }
 async function setPower(d,on){
-  if(await connect(d)){d.on=on;send(d,'power',cmd.power(d,on));render()}
+  if(!await connect(d))return;
+  if(on===undefined)on=!d.on;
+  d.on=on;store(d);send(d,'power',cmd.power(d,on));render()
 }
 function setBright(d,v){d.bright=v;store(d);send(d,'bright',cmd.bright(d));render()}
 
@@ -172,7 +196,7 @@ for(const d of devices){
   <button class="power" aria-label="${d.name} an oder aus">⏻</button></div>`;
   el.querySelector('.title').onclick=()=>show(d);
   el.querySelector('input').oninput=e=>setBright(d,+e.target.value);
-  el.querySelector('.power').onclick=()=>setPower(d,!d.on);
+  el.querySelector('.power').onclick=()=>setPower(d);
   $('cards').appendChild(el); d.el=el;
 }
 
