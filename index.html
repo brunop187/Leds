@@ -14,20 +14,41 @@ button.main{background:#3478f6;font-weight:600}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 canvas{width:100%;max-width:340px;aspect-ratio:1;align-self:center;touch-action:none;border-radius:50%}
 #dots{display:flex;justify-content:space-between}
-#dots button{width:40px;height:40px;padding:0;border-radius:50%;border:2px solid #555}
+#saved{display:flex;flex-wrap:wrap;gap:12px}
+#del.active{background:#c0392b}
+#dots button,#saved button{width:40px;height:40px;padding:0;border-radius:50%;border:2px solid #555}
 input[type=range]{width:100%}
+[hidden]{display:none!important}
+.card{background:#1e222b;border-radius:20px;padding:16px;display:flex;flex-direction:column;gap:14px}
+.title{display:flex;justify-content:space-between;align-items:center;background:none;padding:0;text-align:left;font-size:20px;font-weight:600}
+.title small{display:block;font-size:13px;font-weight:400;color:#aab;margin-top:2px}
+.colors{display:flex;flex-wrap:wrap;gap:12px}
+.colors button{width:46px;height:46px;padding:0;border-radius:50%;border:2px solid #555}
+.controls{display:flex;gap:14px;align-items:center}
+.controls input{flex:1;accent-color:#ecc520}
+.pct{width:3.2em;text-align:right;color:#aab}
+.power{width:52px;height:52px;flex:none;padding:0;border-radius:50%;font-size:24px;background:#444}
+.power.is-on{background:#00a8e8}
 label{display:flex;flex-direction:column;gap:6px}
 #status{text-align:center;color:#aab;min-height:1.3em}
 </style>
 </head>
 <body>
-<main>
+<main id="home">
 <h1>Meine LEDs</h1>
+<div id="cards" style="display:contents"></div>
+</main>
+
+<main id="detail" hidden>
+<button id="back">‹ Zurück</button>
+<h1 id="name"></h1>
 <button class="main" id="connect">Verbinden</button>
-<div id="status">Nicht verbunden</div>
+<div id="status"></div>
 <canvas id="wheel" width="680" height="680"></canvas>
 <div id="dots"></div>
-<label>Helligkeit<input type="range" id="bright" min="5" max="255" value="150"></label>
+<div class="row"><button id="save">Farbe speichern</button><button id="del">Löschen</button></div>
+<div class="colors" id="saved"></div>
+<label>Helligkeit<input type="range" id="bright" min="5" max="255"></label>
 <div class="row"><button id="on">An</button><button id="off">Aus</button></div>
 <label>Controller-Typ (falls nichts passiert, den nächsten probieren)
 <select id="type">
@@ -38,79 +59,168 @@ label{display:flex;flex-direction:column;gap:6px}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-const say=t=>$('status').textContent=t;
-let ch=null, color=[255,165,0], pending={}, busy=false;
+const load=(k,d)=>{try{const v=JSON.parse(localStorage.getItem(k));return v??d}catch(e){return d}};
+const keep=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+const uuid=h=>'0000'+h+'-0000-1000-8000-00805f9b34fb';
 
-try{$('type').value=localStorage.getItem('ledType')||'sp110e'}catch(e){}
-$('type').onchange=()=>{try{localStorage.setItem('ledType',$('type').value)}catch(e){}};
+// Die beiden Geräte: jedes hat eigene Farben, Helligkeit und Verbindung
+let oldType='sp110e'; try{oldType=localStorage.getItem('ledType')||oldType}catch(e){}
+const devices=[['bled','B.led'],['rahmen','Rahmen']].map(([key,name])=>({
+  key,name,ch:null,dev:null,pending:{},busy:false,connecting:null,on:false,color:[255,165,0],msg:'Nicht verbunden',
+  ...{type:oldType,bright:150,saved:load('ledColors',[]),id:null},
+  ...load('led_'+key,{})
+}));
+const store=d=>keep('led_'+d.key,{type:d.type,bright:d.bright,saved:d.saved,id:d.id,color:d.color});
+let current=null, deleting=false;
 
 // Befehle je nach Controller
 const cmd={
-  color(c,b){const t=$('type').value;
-    return t==='sp110e'?[...c,0x1E]:t==='sp105e'?[0x38,...c,0x1E]:[0xA0,0x69,4,...c,b]},
-  bright(b){const t=$('type').value;
-    return t==='sp110e'?[b,0,0,0x2A]:t==='sp105e'?[0x38,b,0,0,0x2A]:[0xA0,0x66,1,b]},
-  power(on){const t=$('type').value;
-    return t==='sp110e'?[0,0,0,on?0xAA:0xAB]:t==='sp105e'?[0x38,0,0,0,0xAA]:[0xA0,0x62,1,on?1:0]}
+  color(d,c){return d.type==='sp110e'?[...c,0x1E]:d.type==='sp105e'?[0x38,...c,0x1E]:[0xA0,0x69,4,...c,d.bright]},
+  bright(d){const b=d.bright;return d.type==='sp110e'?[b,0,0,0x2A]:d.type==='sp105e'?[0x38,b,0,0,0x2A]:[0xA0,0x66,1,b]},
+  power(d,on){return d.type==='sp110e'?[0,0,0,on?0xAA:0xAB]:d.type==='sp105e'?[0x38,0,0,0,0xAA]:[0xA0,0x62,1,on?1:0]}
 };
 
+function say(d,t){d.msg=t;render()}
+
 // Nur den neuesten Wert je Art senden, damit nichts staut
-async function send(key,bytes){
-  if(!ch){say('Bitte zuerst verbinden');return}
-  pending[key]=bytes;
-  if(busy)return;
-  busy=true;
+async function send(d,key,bytes){
+  if(!d.ch)return;
+  d.pending[key]=bytes;
+  if(d.busy)return;
+  d.busy=true;
   try{
     let k;
-    while((k=Object.keys(pending)[0])){
-      const data=new Uint8Array(pending[k]); delete pending[k];
+    while((k=Object.keys(d.pending)[0])){
+      const data=new Uint8Array(d.pending[k]); delete d.pending[k];
+      const ch=d.ch;
       if(ch.properties&&ch.properties.writeWithoutResponse&&ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(data);
       else await ch.writeValue(data);
       await new Promise(r=>setTimeout(r,60));
     }
-  }catch(e){pending={};say('Fehler beim Senden: '+e.message)}
-  busy=false;
+  }catch(e){d.pending={};say(d,'Fehler beim Senden')}
+  d.busy=false;
 }
 
-$('connect').onclick=async()=>{
-  if(!navigator.bluetooth){say('Dieser Browser kann kein Bluetooth. Am iPhone bitte in Bluefy öffnen.');return}
-  let step='Gerät auswählen';
-  try{
-    say('Suche…');
-    const ids=['0000ffe0-0000-1000-8000-00805f9b34fb','0000fff0-0000-1000-8000-00805f9b34fb','0000ffd0-0000-1000-8000-00805f9b34fb','0000ffd5-0000-1000-8000-00805f9b34fb','0000ffb0-0000-1000-8000-00805f9b34fb','0000ff00-0000-1000-8000-00805f9b34fb','0000ae00-0000-1000-8000-00805f9b34fb','6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
-    const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:ids});
-    dev.addEventListener('gattserverdisconnected',()=>{ch=null;say('Verbindung getrennt')});
-    step='Verbinden'; say(step+'…');
-    const server=await dev.gatt.connect();
-    step='Dienste lesen'; say(step+'…');
-    let found=[], service=null, target=null;
-    for(const s of await server.getPrimaryServices()){
-      const list=await s.getCharacteristics();
-      found.push(s.uuid.slice(0,8)+': '+list.map(c=>c.uuid.slice(0,8)).join(', '));
-      const c=list.find(c=>/^(0000)?ffe1/i.test(c.uuid));
-      if(c){service=s;target=c}
-    }
-    if(!target){say('Anderer Controller. Bitte Screenshot schicken: '+(found.join(' | ')||'keine Dienste'));return}
-    ch=target;
-    if($('type').value==='sp110e'){
-      // Anmeldung, die manche SP110E verlangen
-      try{const n=await service.getCharacteristic('0000ffe2-0000-1000-8000-00805f9b34fb');await n.writeValue(new Uint8Array([1,0]))}catch(e){}
-      await send('hello',[0x01,0xB7,0xE3,0xD5]);
-    }
-    say('Verbunden mit '+(dev.name||'Controller'));
-  }catch(e){say('Fehler bei „'+step+'“: '+((e&&e.message)||String(e)))}
-};
+async function open_(d,dev){
+  say(d,'Verbinde…');
+  const server=await dev.gatt.connect();
+  let service=null,target=null;
+  for(const s of await server.getPrimaryServices()){
+    const c=(await s.getCharacteristics()).find(c=>/^(0000)?ffe1/i.test(c.uuid));
+    if(c){service=s;target=c}
+  }
+  if(!target)throw new Error('Das ist kein passender Controller');
+  d.ch=target; d.dev=dev; d.id=dev.id; store(d);
+  if(d.type==='sp110e'){
+    // Anmeldung, die manche SP110E verlangen
+    try{const n=await service.getCharacteristic(uuid('ffe2'));await n.writeValue(new Uint8Array([1,0]))}catch(e){}
+    await send(d,'hello',[0x01,0xB7,0xE3,0xD5]);
+  }
+  say(d,'Verbunden');
+}
 
-const setColor=c=>{color=c;send('color',cmd.color(c,+$('bright').value))};
-$('bright').oninput=()=>send('bright',cmd.bright(+$('bright').value));
-$('on').onclick=()=>send('power',cmd.power(true));
-$('off').onclick=()=>send('power',cmd.power(false));
+// Reißt die Verbindung ab, wird ohne Antippen neu verbunden
+async function lost(d){
+  d.ch=null; say(d,'Verbindung getrennt');
+  for(let i=0;i<3&&!d.ch;i++){
+    await new Promise(r=>setTimeout(r,2000));
+    try{await open_(d,d.dev)}catch(e){say(d,'Verbindung getrennt')}
+  }
+}
 
-for(const c of [[255,0,0],[0,255,0],[0,0,255],[255,255,0],[255,0,255],[0,255,255],[255,255,255]]){
+function watch(d,dev){
+  if(!dev.ledWatched){dev.ledWatched=true;dev.addEventListener('gattserverdisconnected',()=>{
+    const owner=devices.find(x=>x.dev===dev&&x.ch); if(owner)lost(owner)})}
+}
+
+function connect(d){
+  if(d.ch)return Promise.resolve(true);
+  if(d.connecting)return d.connecting;
+  return d.connecting=(async()=>{
+    try{
+      if(!navigator.bluetooth){say(d,'Bitte in Bluefy öffnen');return false}
+      say(d,'Suche…');
+      const dev=d.dev||await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[uuid('ffe0')]});
+      if(devices.some(x=>x!==d&&x.ch&&x.dev.id===dev.id)){say(d,'Dieses Gerät ist schon beim anderen verbunden');return false}
+      watch(d,dev); await open_(d,dev); return true;
+    }catch(e){d.dev=null;say(d,'Nicht verbunden ('+((e&&e.message)||String(e))+')');return false}
+    finally{d.connecting=null}
+  })();
+}
+
+// Ist noch nicht verbunden, wird zuerst verbunden und dann gesendet
+async function setColor(d,c){
+  d.color=[...c]; store(d);
+  if(await connect(d)){d.on=true;send(d,'color',cmd.color(d,d.color));send(d,'bright',cmd.bright(d));render()}
+}
+async function setPower(d,on){
+  if(await connect(d)){d.on=on;send(d,'power',cmd.power(d,on));render()}
+}
+function setBright(d,v){d.bright=v;store(d);send(d,'bright',cmd.bright(d));render()}
+
+function swatch(c,label,fn){
   const b=document.createElement('button');
-  b.style.background=`rgb(${c})`; b.setAttribute('aria-label','Farbe '+c);
-  b.onclick=()=>setColor(c); $('dots').appendChild(b);
+  b.style.background=`rgb(${c})`; b.setAttribute('aria-label',label); b.onclick=fn; return b;
 }
+
+// Karten auf der Hauptseite
+for(const d of devices){
+  const el=document.createElement('section'); el.className='card'; el.id='card-'+d.key;
+  el.innerHTML=`<button class="title"><span>${d.name}<small></small></span><span>›</span></button>
+  <div class="colors"></div>
+  <div class="controls"><input type="range" min="5" max="255" aria-label="Helligkeit ${d.name}"><span class="pct"></span>
+  <button class="power" aria-label="${d.name} an oder aus">⏻</button></div>`;
+  el.querySelector('.title').onclick=()=>show(d);
+  el.querySelector('input').oninput=e=>setBright(d,+e.target.value);
+  el.querySelector('.power').onclick=()=>setPower(d,!d.on);
+  $('cards').appendChild(el); d.el=el;
+}
+
+function render(){
+  for(const d of devices){
+    d.el.querySelector('small').textContent=d.msg;
+    const box=d.el.querySelector('.colors'); box.innerHTML='';
+    d.saved.forEach((c,i)=>box.appendChild(swatch(c,d.name+' Farbe '+(i+1),()=>setColor(d,c))));
+    if(!d.saved.length)box.textContent='Noch keine Farben gespeichert';
+    d.el.querySelector('input').value=d.bright;
+    d.el.querySelector('.pct').textContent=Math.round(d.bright/255*100)+'%';
+    d.el.querySelector('.power').classList.toggle('is-on',d.on);
+  }
+  const d=current; if(!d)return;
+  $('name').textContent=d.name; $('status').textContent=d.msg;
+  $('connect').textContent=d.ch?'Verbunden ✓':'Verbinden';
+  $('bright').value=d.bright; $('type').value=d.type;
+  $('del').classList.toggle('active',deleting); $('del').textContent=deleting?'Fertig':'Löschen';
+  $('saved').innerHTML='';
+  d.saved.forEach((c,i)=>{
+    const b=swatch(c,'Gespeicherte Farbe '+(i+1),()=>{
+      if(deleting){d.saved.splice(i,1);store(d);render()}else setColor(d,c)});
+    if(deleting){b.textContent='✕';b.style.textShadow='0 0 4px #000'}
+    $('saved').appendChild(b);
+  });
+}
+
+function show(d){
+  current=d; deleting=false;
+  $('home').hidden=!!d; $('detail').hidden=!d;
+  if(d){g.putImageData(img,0,0);connect(d)}
+  render(); scrollTo(0,0);
+}
+$('back').onclick=()=>{if(current.ch)current.msg='Verbunden';show(null)};
+$('connect').onclick=()=>connect(current);
+$('bright').oninput=()=>setBright(current,+$('bright').value);
+$('on').onclick=()=>setPower(current,true);
+$('off').onclick=()=>setPower(current,false);
+$('type').onchange=()=>{current.type=$('type').value;store(current)};
+$('save').onclick=()=>{
+  const d=current;
+  if(d.saved.some(c=>String(c)===String(d.color))){say(d,'Diese Farbe ist schon gespeichert');return}
+  d.saved.push([...d.color]); store(d); say(d,'Farbe gespeichert');
+};
+$('del').onclick=()=>{deleting=!deleting;render()};
+
+for(const c of [[255,0,0],[0,255,0],[0,0,255],[255,255,0],[255,0,255],[0,255,255],[255,255,255]])
+  $('dots').appendChild(swatch(c,'Farbe '+c,()=>setColor(current,c)));
 
 // Farbrad: Winkel = Farbton, Abstand zur Mitte = Sättigung
 const cv=$('wheel'),g=cv.getContext('2d'),R=cv.width/2;
@@ -130,10 +240,21 @@ function pick(e){
   g.putImageData(img,0,0);
   g.beginPath();g.arc(R+dx,R+dy,18,0,7);g.lineWidth=6;g.strokeStyle='#000';g.stroke();
   g.lineWidth=3;g.strokeStyle='#fff';g.stroke();
-  setColor(c);
+  setColor(current,c);
 }
 cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);pick(e)};
 cv.onpointermove=e=>{if(cv.hasPointerCapture(e.pointerId))pick(e)};
+render();
+
+// Falls der Browser bekannte Geräte kennt, ohne Antippen verbinden
+(async()=>{
+  try{
+    for(const dev of await navigator.bluetooth.getDevices()){
+      const d=devices.find(x=>x.id===dev.id);
+      if(d){d.dev=dev;watch(d,dev);connect(d)}
+    }
+  }catch(e){}
+})();
 </script>
 </body>
 </html>
